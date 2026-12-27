@@ -321,6 +321,50 @@ impl UsbDeviceInfo {
     }
 }
 
+// A short packet before the last page can leave the request pending.
+// Keep each request within a 4 KiB boundary, rounded down to whole packets.
+#[cfg(any(test, target_os = "macos"))]
+fn page_bounded_read_size(addr: usize, remaining: usize, packet: usize) -> usize {
+    let room = 4096 - (addr % 4096);
+    room.min(remaining) / packet * packet
+}
+
+#[cfg(target_os = "macos")]
+async fn receive_page_bounded_bulk(
+    ep: &mut nusb::Endpoint<Bulk, In>,
+    max_size: usize,
+    timeout: Duration,
+) -> Result<Vec<u8>, crate::PtpError> {
+    let packet = ep.max_packet_size();
+    let limit = align_to_packet_size(max_size, packet);
+    let mut bytes = Vec::new();
+    // A large allocation usually starts on a page boundary on macOS.
+    // Check the address rather than relying on the allocator for alignment.
+    let mut buffer = Buffer::new(64 * 1024);
+    let mut timer = Box::pin(Delay::new(timeout));
+    loop {
+        let size = page_bounded_read_size(buffer.as_ptr() as usize, limit - bytes.len(), packet);
+        if size == 0 {
+            return Err(crate::PtpError::Io(std::io::Error::other(
+                "no aligned USB packet fits in page",
+            )));
+        }
+        buffer.clear();
+        buffer.set_requested_len(size);
+        ep.submit(buffer);
+        let c = match futures::future::select(Box::pin(ep.next_complete()), timer.as_mut()).await {
+            futures::future::Either::Left((completion, _)) => completion,
+            futures::future::Either::Right(_) => return Err(crate::PtpError::Timeout),
+        };
+        c.status.map_err(|e| clear_halt_if_stalled(ep, e))?;
+        bytes.extend_from_slice(&c.buffer[..c.actual_len]);
+        if c.actual_len < size || bytes.len() >= limit {
+            return Ok(bytes);
+        }
+        buffer = c.buffer;
+    }
+}
+
 /// USB transport implementation using nusb.
 pub struct NusbTransport {
     interface: nusb::Interface,
@@ -333,9 +377,17 @@ pub struct NusbTransport {
     /// Cancel by reading the rest of the transfer instead of sending CLASS_CANCEL.
     /// Set from `GetDeviceInfo`; see `Transport::set_drain_on_cancel`.
     drain_on_cancel: AtomicBool,
+    #[cfg(target_os = "macos")]
+    page_bounded_reads: bool,
 }
 
 impl NusbTransport {
+    #[cfg(target_os = "macos")]
+    pub(crate) fn with_page_bounded_reads(mut self, enabled: Option<bool>) -> Self {
+        self.page_bounded_reads = enabled.unwrap_or(self.page_bounded_reads);
+        self
+    }
+
     /// Default timeout for bulk transfers (30 seconds for large file transfers).
     pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -709,6 +761,9 @@ impl NusbTransport {
             interrupt_in: Mutex::new(interrupt_in),
             timeout,
             drain_on_cancel: AtomicBool::new(false),
+            #[cfg(target_os = "macos")]
+            page_bounded_reads: std::env::var_os("MTP_RS_PAGE_BOUNDED_READS").as_deref()
+                == Some(std::ffi::OsStr::new("1")),
         })
     }
 
@@ -940,6 +995,13 @@ impl Transport for NusbTransport {
     }
 
     async fn receive_bulk(&self, max_size: usize) -> Result<Vec<u8>, crate::PtpError> {
+        #[cfg(target_os = "macos")]
+        if self.page_bounded_reads {
+            let mut ep = self.bulk_in.lock().await;
+            if ep.pending() == 0 && ep.max_packet_size() != 0 {
+                return receive_page_bounded_bulk(&mut ep, max_size, self.timeout).await;
+            }
+        }
         self.receive_bulk_within(max_size, self.timeout).await
     }
 
@@ -1483,6 +1545,20 @@ fn location_id_from_topology(dev: &nusb::DeviceInfo) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_read_stays_on_one_page() {
+        for packet in [64, 512, 1024] {
+            for offset in 0..4096 {
+                for remaining in [packet, 4096, 65536] {
+                    let n = page_bounded_read_size(offset, remaining, packet);
+                    assert_eq!(n % packet, 0);
+                    assert!(offset + n <= 4096 && n <= remaining);
+                    assert!(n + packet > remaining || offset + n + packet > 4096);
+                }
+            }
+        }
+    }
 
     fn response_bytes(code: u16, tx_id: u32, params: &[u32]) -> Vec<u8> {
         let len = 12 + 4 * params.len();

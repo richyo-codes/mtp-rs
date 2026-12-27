@@ -258,3 +258,9 @@ alone: swapping phones between two enumerations, or an Android phone re-enumerat
 charge-only into file transfer (new product ID), must read as `Left` then `Arrived`. A failed
 enumeration keeps the last known set rather than reporting everything as departed.
 
+## Page-bounded USB reads
+
+Call `MtpDevice::builder().page_bounded_reads(true)` before opening a device
+to limit bulk reads to one page per request on macOS. Passing `false` disables the
+option for that session even when `MTP_RS_PAGE_BOUNDED_READS=1` is set.
+See [USB transport](../transport/DETAILS.md) for the tradeoffs.

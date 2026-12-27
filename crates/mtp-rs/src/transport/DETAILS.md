@@ -188,3 +188,34 @@ Uploads go through `Transport::send_bulk_streaming()`, so a file is never buffer
   stream sends nothing).
 - See `NusbTransport::send_bulk_streaming()` for the full implementation.
 
+## Page-bounded USB reads for controller compatibility
+
+A USB bulk IN request can time out even after the device returns a short
+reply. In testing, the timeout depended on whether the reply ended before
+the last buffer segment. The exact cause remains unconfirmed.
+
+For a transfer without Event Data, [xHCI §4.10.1.1.2](https://www.intel.com/content/dam/www/public/us/en/documents/technical-specifications/extensible-host-controler-interface-usb-xhci.pdf#page=193)
+requires two events when an early segment requests notification on a short
+packet (ISP only) and the last requests completion (IOC). Some controllers
+[omit the second event](https://bugs.debian.org/808953).
+The [Linux xHCI driver](https://codebrowser.dev/linux/linux/drivers/usb/host/xhci-ring.c.html#2518)
+can finish bulk and interrupt transfers on the short-packet event alone.
+
+If opening a device times out during `GetDeviceInfo`, try setting
+`MTP_RS_PAGE_BOUNDED_READS=1`. Only the macOS USB backend currently
+implements this option.
+
+The transport keeps each ordinary bulk IN request within a 4 KiB page and
+requests whole endpoint packets. It combines reads until it
+reaches the size limit or receives a short packet, including a zero-length
+packet. Each logical read uses one deadline. The extra requests may reduce
+throughput, so the option is off by default.
+
+Connect only the intended device for this read-only comparison. The
+`read_probe` example checks a file on the first storage.
+
+```sh
+cargo run -p mtp-rs-cli -- --timeout 1 info
+MTP_RS_PAGE_BOUNDED_READS=1 cargo run -p mtp-rs-cli -- --timeout 1 info
+MTP_RS_PAGE_BOUNDED_READS=1 cargo run -p mtp-rs --example read_probe
+```

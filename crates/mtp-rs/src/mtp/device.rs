@@ -487,6 +487,7 @@ impl AnswerWait {
 
 /// Builder for MtpDevice configuration.
 pub struct MtpDeviceBuilder {
+    page_bounded_reads: Option<bool>,
     timeout: Duration,
     known_devices: Vec<(u16, u16)>,
     backend: Backend,
@@ -500,6 +501,7 @@ impl MtpDeviceBuilder {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            page_bounded_reads: None,
             timeout: NusbTransport::DEFAULT_TIMEOUT,
             known_devices: Vec::new(),
             backend: Backend::default(),
@@ -508,6 +510,18 @@ impl MtpDeviceBuilder {
             upload_pacing: crate::UploadPacing::default(),
             answer_wait: AnswerWait::default(),
         }
+    }
+
+    /// Keep USB bulk reads within 4 KiB boundaries for controller compatibility.
+    ///
+    /// Use this if USB reads time out after a short packet.
+    /// More USB submissions may reduce throughput.
+    /// Overrides MTP_RS_PAGE_BOUNDED_READS for this session.
+    /// Currently only the macOS USB backend uses this option.
+    #[must_use]
+    pub fn page_bounded_reads(mut self, enabled: bool) -> Self {
+        self.page_bounded_reads = Some(enabled);
+        self
     }
 
     /// Choose which backend to open (default [`Backend::Auto`]).
@@ -882,6 +896,8 @@ impl MtpDeviceBuilder {
 
     async fn open_usb_device(self, device: nusb::Device) -> Result<MtpDevice, Error> {
         let transport = NusbTransport::open_with_timeout(device, self.timeout).await?;
+        #[cfg(target_os = "macos")]
+        let transport = transport.with_page_bounded_reads(self.page_bounded_reads);
         let transport: Arc<dyn Transport> = Arc::new(transport);
 
         let session = Arc::new(self.open_ptp_session(transport.clone()).await?);
